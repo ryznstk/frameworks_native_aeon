@@ -262,9 +262,23 @@ static inline std::pair<SkRRect, SkRRect> getBoundsAndClip(
     return {SkRRect::MakeRect(bounds), clip};
 }
 
+static inline bool hasShadeBackdropGlass(const android::renderengine::LayerSettings& layer) {
+    for (const BlurRegion& region : layer.blurRegions) {
+        if (region.isShadeBackdrop()) return true;
+    }
+    return false;
+}
+
+static inline bool hasBlurRegions(const android::renderengine::LayerSettings& layer) {
+    for (const BlurRegion& region : layer.blurRegions) {
+        if (!region.isShadeBackdropMarker() && !region.isFlat()) return true;
+    }
+    return false;
+}
+
 static inline bool layerSamplesBehind(const android::renderengine::LayerSettings& layer,
                                       bool colorTransformModifiesAlpha) {
-    if (layer.backgroundBlurRadius > 0 || layer.blurRegions.size() ||
+    if (layer.backgroundBlurRadius > 0 || hasBlurRegions(layer) ||
         layer.postProcessTarget == LayerSettings::SampleTarget::Behind) {
         // return false if the content is opaque and would therefore occlude the blur
         const bool opaqueContent = (!layer.source.buffer.buffer || layer.source.buffer.isOpaque) &&
@@ -1233,7 +1247,8 @@ void SkiaRenderEngine::drawLayersInternal(
                 requiresCompositionLayer = true;
             }
             for (auto region : layer.blurRegions) {
-                if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                if (!region.isShadeBackdropMarker() &&
+                    region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
                     requiresCompositionLayer = true;
                 }
             }
@@ -1374,7 +1389,7 @@ void SkiaRenderEngine::drawLayersInternal(
         if (!display.skipBlurTracking) {
             std::unordered_set<BlurSwapChainKey, BlurSwapChainKey::Hash> currentFrameBlurKeys;
             for (const auto& checkLayer : layers) {
-                if (checkLayer.backgroundBlurRadius > 0 || checkLayer.blurRegions.size() > 0) {
+                if (checkLayer.backgroundBlurRadius > 0 || hasBlurRegions(checkLayer)) {
                     // Skip pipelined swap chains for low-fps/throttled blurs to let them use static
                     // cache instead
                     if (checkLayer.blurThrottlingTargetFps > 0 &&
@@ -1405,7 +1420,8 @@ void SkiaRenderEngine::drawLayersInternal(
                         chain.mLastActiveFrameNumber = currentDisplayFrame;
                     }
                     for (size_t k = 0; k < checkLayer.blurRegions.size(); ++k) {
-                        if (checkLayer.blurRegions[k].blurRadius > 0) {
+                        if (checkLayer.blurRegions[k].blurRadius > 0 &&
+                            !checkLayer.blurRegions[k].isShadeBackdropMarker()) {
                             BlurSwapChainKey swapChainKey(display.namePlusId,
                                                           checkLayer.uniqueLayerId,
                                                           static_cast<int32_t>(k));
@@ -1618,7 +1634,8 @@ void SkiaRenderEngine::drawLayersInternal(
                             requiresCrossFadeWithBlurInput = true;
                         }
                         for (auto region : layer.blurRegions) {
-                            if (region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+                            if (!region.isShadeBackdropMarker() &&
+                                region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
                                 requiresCrossFadeWithBlurInput = true;
                             }
                         }
@@ -1627,14 +1644,15 @@ void SkiaRenderEngine::drawLayersInternal(
                     // the shade) are drawn after its backdrop blur. Without a copy they would blur
                     // the backdrop just drawn instead of what lies behind the window, so their
                     // own blur radius would barely show.
-                    if (layer.backgroundBlurRadius > 0 && !layer.blurRegions.empty()) {
+                    if (layer.backgroundBlurRadius > 0 && hasBlurRegions(layer)) {
                         requiresCrossFadeWithBlurInput = true;
                     }
                     // Glass slabs sample the unblurred input whatever their blur radius is.
                     for (const auto& region : layer.blurRegions) {
-                        if (region.blurRadius > 0 &&
+                        if (region.blurRadius > 0 && !region.isShadeBackdropMarker() &&
                             mBlurFilter->glassSamplesInput(region.material) &&
-                            !getBlurRRect(region).isRect()) {
+                            (BlurFilter::isTonedMaterial(region.material) ||
+                             !getBlurRRect(region).isRect())) {
                             requiresCrossFadeWithBlurInput = true;
                         }
                     }
@@ -1775,35 +1793,38 @@ void SkiaRenderEngine::drawLayersInternal(
                     temporaryBlurredImage = generateBlurredImage(layer.backgroundBlurRadius, blurRect);
 
                     // Only the shade's backdrop is Liquid Glass; any other window blur, such as
-                    // home's wallpaper blur while an app closes, stays a plain blur.
+                    // home's wallpaper blur while an app closes, stays a plain blur. So does the
+                    // backdrop of a shade that draws its own glass over it: the window blur's
+                    // tint would show through that glass while it fades.
+                    const bool ownGlass = hasShadeBackdropGlass(layer);
                     const int32_t material =
-                            layer.name.starts_with("VRI-NotificationShade#") ? 0 : -1;
+                            layer.name.starts_with("VRI-NotificationShade#") && !ownGlass ? 0 : -1;
                     mBlurFilter->drawBlurRegion(canvas, bounds, layer.backgroundBlurRadius,
                                                 layer.backgroundBlurScale, 1.0f, blurRect,
                                                 temporaryBlurredImage, blurInput, material);
                 }
 
-                if (layer.blurRegions.size()) {
+                if (hasBlurRegions(layer)) {
                     SkAutoCanvasRestore acr(canvas, true);
                     canvas->concat(getSkM44(layer.blurRegionTransform).asM33());
 
                     // Clustering regions by blur radius allows regions with a shared blur radius to
-                    // reuse the same result from generateTemporaryImage(...). The exact order does
-                    // not matter. Initial sizes for ftl stack-first collections were chosen
-                    // semi-arbitrarily.
+                    // reuse the same result from generateTemporaryImage(...). Panels are drawn in a
+                    // first pass and the glass on them in a second, so that no order of the radii
+                    // puts a panel on top of it. Initial sizes for ftl stack-first collections were
+                    // chosen semi-arbitrarily.
                     using BlurRegionList = ftl::SmallVector<BlurRegion, 4>;
-                    ftl::SmallMap<uint32_t, BlurRegionList, 2> regionsPerRadius;
-                    for (const bool panel : {true, false}) {
-                        for (const BlurRegion& region : layer.blurRegions) {
-                            // Dimmed glass is a tile, drawn over the panels like material 0.
-                            const bool isPanel = region.material >= 5 &&
-                                    region.material != BlurFilter::kDimmedGlassMaterial;
-                            if (region.blurRadius > 0 && isPanel == panel) {
-                                const auto& [entry, _] =
-                                        regionsPerRadius.try_emplace(region.blurRadius,
-                                                                     BlurRegionList());
-                                entry->second.push_back(region);
-                            }
+                    ftl::SmallMap<uint32_t, BlurRegionList, 2> passes[2];
+                    for (const BlurRegion& region : layer.blurRegions) {
+                        // All other glass is on top of these, also a heads-up that was there before
+                        // the panel of the shade came in.
+                        const bool isPanel =
+                                region.isShadeBackdrop() || region.material == BlurRegion::kDock;
+                        if (region.blurRadius > 0 && !region.isShadeBackdropMarker()) {
+                            const auto& [entry, _] =
+                                    passes[isPanel ? 0 : 1].try_emplace(region.blurRadius,
+                                                                        BlurRegionList());
+                            entry->second.push_back(region);
                         }
                     }
 
@@ -1832,45 +1853,61 @@ void SkiaRenderEngine::drawLayersInternal(
                                 }
                             };
 
-                    // Reuse existing temporaryBlurredImage from background blur for any regions
-                    // with the same blur radius.
-                    if (temporaryBlurredImage != nullptr &&
-                        regionsPerRadius.contains(layer.backgroundBlurRadius)) {
-                        for (const BlurRegion& region :
-                             regionsPerRadius.get(layer.backgroundBlurRadius)->get()) {
-                            drawRegion(temporaryBlurredImage, blurRect, region);
-                        }
-                        regionsPerRadius.erase(layer.backgroundBlurRadius);
-                    }
+                    // The radius and rect of temporaryBlurredImage, which is only valid until the
+                    // next blur. It starts as the background's, if there is one.
+                    uint32_t blurredRadius = layer.backgroundBlurRadius;
+                    SkRect blurredRect = blurRect;
 
-                    // Draw remaining regions for each blur radius. Their blur only has to cover
-                    // the regions themselves, plus the blur radius around them so their edges
-                    // still see the content next to them. Blurring the whole layer instead costs
-                    // a full screen pass for every radius, e.g. for small Liquid Glass tiles over
-                    // a shade that blurs at a different radius. Glass that refracts sees
-                    // further out, as far as its rim reaches.
-                    for (const auto& [radius, regions] : regionsPerRadius) {
-                        SkRect regionsRect = SkRect::MakeEmpty();
-                        const float margin = canvas->getTotalMatrix().mapRadius(radius);
+                    // Draw the regions of one pass that share a blur radius. A new blur only has to
+                    // cover the regions of that radius in both passes, plus the blur radius around
+                    // them so their edges still see the content next to them. Blurring the whole
+                    // layer instead costs a full screen pass for every radius, e.g. for small
+                    // Liquid Glass tiles over a shade that blurs at a different radius. Glass that
+                    // refracts sees further out, as far as its rim reaches.
+                    const auto drawRadius = [&](uint32_t radius, const BlurRegionList& regions) {
+                        if (temporaryBlurredImage == nullptr || radius != blurredRadius) {
+                            SkRect regionsRect = SkRect::MakeEmpty();
+                            const float margin = canvas->getTotalMatrix().mapRadius(radius);
+                            for (const auto& pass : passes) {
+                                const auto sameRadius = pass.get(radius);
+                                if (!sameRadius) continue;
+                                for (const BlurRegion& region : sameRadius->get()) {
+                                    const SkRRect rrect = getBlurRRect(region);
+                                    SkRect rect = canvas->getTotalMatrix().mapRect(rrect.rect());
+                                    const float reach = canvas->getTotalMatrix().mapRadius(
+                                            mBlurFilter->lensReach(rrect, region.material));
+                                    const float outset = std::max(margin, reach);
+                                    rect.outset(outset, outset);
+                                    regionsRect.join(rect);
+                                }
+                            }
+                            SkRect regionsBlurRect = blurRect;
+                            if (!regionsBlurRect.intersect(regionsRect)) {
+                                return;
+                            }
+                            {
+                                SFTRACE_NAME("BlurRegion");
+                                temporaryBlurredImage =
+                                        generateBlurredImage(radius, regionsBlurRect);
+                            }
+                            blurredRadius = radius;
+                            blurredRect = regionsBlurRect;
+                        }
                         for (const BlurRegion& region : regions) {
-                            const SkRRect rrect = getBlurRRect(region);
-                            SkRect rect = canvas->getTotalMatrix().mapRect(rrect.rect());
-                            const float reach = canvas->getTotalMatrix().mapRadius(
-                                    mBlurFilter->lensReach(rrect, region.material));
-                            const float outset = std::max(margin, reach);
-                            rect.outset(outset, outset);
-                            regionsRect.join(rect);
+                            drawRegion(temporaryBlurredImage, blurredRect, region);
                         }
-                        SkRect regionsBlurRect = blurRect;
-                        if (!regionsBlurRect.intersect(regionsRect)) {
-                            continue;
+                    };
+
+                    for (const auto& pass : passes) {
+                        // Draw the radius at hand before another blur replaces its image.
+                        const uint32_t atHand = blurredRadius;
+                        if (pass.contains(atHand)) {
+                            drawRadius(atHand, pass.get(atHand)->get());
                         }
-                        {
-                            SFTRACE_NAME("BlurRegion");
-                            temporaryBlurredImage = generateBlurredImage(radius, regionsBlurRect);
-                        }
-                        for (const BlurRegion& region : regions) {
-                            drawRegion(temporaryBlurredImage, regionsBlurRect, region);
+                        for (const auto& [radius, regions] : pass) {
+                            if (radius != atHand) {
+                                drawRadius(radius, regions);
+                            }
                         }
                     }
                 }
@@ -1905,6 +1942,24 @@ void SkiaRenderEngine::drawLayersInternal(
                         }
                     }
                 }
+            }
+        }
+
+        // The panel of the shade is below the glass on it.
+        for (const bool panel : {true, false}) {
+            for (const BlurRegion& region : layer.blurRegions) {
+                if (!region.isFlat() || region.isPanel() != panel) continue;
+                SkAutoCanvasRestore acr(canvas, true);
+                canvas->clipRRect(roundRectClip.isEmpty() ? bounds : roundRectClip, true);
+                canvas->concat(getSkM44(layer.blurRegionTransform).asM33());
+                SkPaint paint;
+                paint.setAntiAlias(true);
+                paint.setColor(panel                                        ? 0xB3000000
+                                       : region.isOnPanel()                 ? 0x59666666
+                                       : region.material == BlurRegion::kFaceLight ? 0xA6F2F2F2
+                                                                            : 0x8C1C1C1E);
+                paint.setAlphaf(paint.getAlphaf() * region.alpha);
+                canvas->drawRRect(getBlurRRect(region), paint);
             }
         }
 

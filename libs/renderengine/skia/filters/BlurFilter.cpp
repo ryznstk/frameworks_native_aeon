@@ -62,16 +62,19 @@ const SkString kEffectSource_BlurFilter_MixEffect(R"(
 // lens: x = rim depth, y = shift at the very edge, z = refractive index, w = the largest
 // tan(incident - refracted), which scales the shift to y. lensHeight: rim height / rim depth.
 // lensRim: x = width, y = strength of the light caught along the rim (dock material only).
-#define LENS_SKSL                                                                   \
-    "uniform float4 lens;\n"                                                       \
-    "uniform float lensHeight;\n"                                                  \
-    "uniform float2 lensRim;\n"                                                   \
+#define LENS_NORMAL_SKSL                                                           \
     "float2 lensNormal(float2 rel, float2 h, float r) {\n"                         \
     "    float2 q = abs(rel) - (h - r);\n"                                         \
     "    float2 n = (q.x > 0.0 && q.y > 0.0) ? normalize(q)\n"                     \
     "             : (q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0));\n"          \
     "    return n * float2(rel.x < 0.0 ? -1.0 : 1.0, rel.y < 0.0 ? -1.0 : 1.0);\n" \
-    "}\n"                                                                          \
+    "}\n"
+
+#define LENS_SKSL                                                                   \
+    "uniform float4 lens;\n"                                                       \
+    "uniform float lensHeight;\n"                                                  \
+    "uniform float2 lensRim;\n"                                                   \
+    LENS_NORMAL_SKSL                                                               \
     "float lensShift(float depth) {\n"                                             \
     "    float k = 1.0 - clamp(depth / lens.x, 0.0, 1.0);\n"                       \
     "    if (k <= 0.0 || lens.y <= 0.0) return 0.0;\n"                             \
@@ -83,17 +86,23 @@ const SkString kEffectSource_BlurFilter_MixEffect(R"(
     "}\n"
 
 // Synkaeon Liquid Glass: the rim refracts, the colours behind are lifted and the rim catches light
-const SkString kEffectSource_LiquidGlassEffect(LENS_SKSL R"(
+const SkString kEffectSource_LiquidGlassEffect(LENS_NORMAL_SKSL R"(
     uniform shader blurredInput;
     uniform shader originalInput;
+    // x: how far in from the edge the glass is curved, y: how far the very edge looks inwards.
+    uniform float2 dome;
+    // The thin line at the very edge that bends outwards. x: width, y: reach, z: opacity.
+    uniform float3 ray;
     uniform float clarity;
     uniform float4 bounds;
-    uniform float radius;
+    // The radius of the corners at the top and at the bottom.
+    uniform float2 radius;
     uniform float band;
     uniform float rim;
     uniform float saturation;
     uniform float gain;
     uniform float lift;
+    uniform float litCap;
     uniform float edgeClear;
     uniform float2 cap;
 
@@ -105,15 +114,18 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_SKSL R"(
     half4 main(float2 xy) {
         float2 c = (bounds.xy + bounds.zw) * 0.5;
         float2 h = (bounds.zw - bounds.xy) * 0.5;
-        float r = min(radius, min(h.x, h.y));
+        float r = min(xy.y < c.y ? radius.x : radius.y, min(h.x, h.y));
         float d = roundRect(xy, c, h, r);
         // The outward normal straight from the distance field's own terms, rather than by four
-        // more evaluations of it per pixel.
-        float2 n = lensNormal(xy - c, h, r);
+        // more evaluations of it per pixel. Its corners are wider than those of the outline, so
+        // that the bend turns gently from one side to the next.
+        float2 n = lensNormal(xy - c, h, min(r * 1.5, min(h.x, h.y)));
 
         // 0 across the flat middle, 1 at the very edge.
         float t = clamp(1.0 + d / band, 0.0, 1.0);
-        float2 src = xy + n * lensShift(-d);
+        // The edge is a quarter circle, which shows what lies further in, squeezed towards the rim.
+        float u = 1.0 - clamp(-d / dome.x, 0.0, 1.0);
+        float2 src = xy - n * dome.y * (1.0 - sqrt(1.0 - u * u));
         // Frosted across the middle so what sits on the glass stays legible, clearer towards the
         // rim, where the bent picture of what's behind shows through.
         float clear = clarity + (1.0 - clarity) * edgeClear * t * t;
@@ -121,6 +133,11 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_SKSL R"(
         // Most of a slab is its flat middle, where nothing of the sharp backdrop shows.
         if (clear > 0.002) {
             rgb = mix(rgb, originalInput.eval(src).rgb, half(clear));
+        }
+        if (ray.z > 0.0 && -d < ray.x) {
+            float v = 1.0 - clamp(-d / ray.x, 0.0, 1.0);
+            float2 outside = xy + n * ray.y * (1.0 - sqrt(1.0 - v * v));
+            rgb = mix(rgb, blurredInput.eval(outside).rgb, half(ray.z));
         }
 
         half l = dot(rgb, half3(0.2126, 0.7152, 0.0722));
@@ -132,6 +149,11 @@ const SkString kEffectSource_LiquidGlassEffect(LENS_SKSL R"(
             half room = half(cap.y - cap.x);
             rgb *= (half(cap.x) + room * (1.0 - exp((half(cap.x) - luma) / room))) / luma;
         }
+        // By the light that a color really gives off, close to its square, or bright green and
+        // magenta would pass the limit.
+        rgb = max(rgb, half3(0.0));
+        half lit = sqrt(dot(rgb * rgb, half3(0.2126, 0.7152, 0.0722)));
+        if (lit > half(litCap)) rgb *= half(litCap) / lit;
 
         float facing = dot(n, normalize(float2(-0.6, -1.0)));
         float edge = pow(t, 6.0);
@@ -150,9 +172,15 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
     uniform half4 color3;
     uniform half4 lift;
     uniform float4 bounds;
-    uniform float radius;
-    uniform float edge[16];
-    uniform float glow[9];
+    // The radius of the corners at the top and at the bottom.
+    uniform float2 radius;
+    // The lit line: solid and faded out depths in px, below and above; its strength there; and the
+    // parts of the way to the other side that it is full up to and gone from.
+    uniform float4 rimWidth;
+    uniform float2 rimAlpha;
+    uniform float4 rimFade;
+    // Strength, depth in px and height in px of the glow.
+    uniform float3 glow;
     uniform float axRim[20];
     uniform half4 axRimColor;
     uniform half4 axTint;
@@ -161,69 +189,37 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
         float2 q = abs(p) - b + r;
         return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     }
-    float getDis(float2 pos, float2 halfSize) {
-        float2 rect = abs(pos - halfSize);
-        return rect.x + rect.y;
+    // A ramp that is steeper towards 1 the larger k is, but still starts out soft.
+    float peaked(float x, float k) { return 0.5 * (x + pow(x, k)); }
+    // Light from below that spills into the glass over its lower edge. Bright glass gets less, and
+    // glass much taller than the light is deep gets none.
+    half3 innerGlow(float2 pos, float2 halfSize, float d, half3 color) {
+        float luma = dot(color, half3(0.2126, 0.7152, 0.0722));
+        float room = clamp(1.96 - 1.6 * luma, 0.0, 1.0);
+        float low = smoothstep(-glow.y, 0.0, pos.y + glow.z - 1.3 * halfSize.y);
+        float spill = low * smoothstep(-glow.y, 0.0, d);
+        return saturate(color + half(glow.x * room * room * peaked(spill, 8.0)));
     }
-    float random(float2 st) {
-        return fract(sin(dot(st, float2(12.9898, 78.233))) * 43758.5453);
-    }
-    float softLight(float s, float d) {
-        return s <= 0.5 ? d - (1.0 - 2.0 * s) * d * (1.0 - d) : d + (2.0 * s - 1.0) * (sqrt(d) - d);
-    }
-    half3 innerGlow(float2 xy, float2 pos, float2 halfSize, float corner, float d, half3 color) {
-        float gray = clamp((dot(float3(0.2126, 0.7152, 0.0722), color) - 0.6) * 1.6, 0.0, 1.0);
-        float2 fade = float2(glow[0], glow[1]) * (1.0 - gray) * (1.0 - gray);
-        if (fade.x < 1e-4 && fade.y < 1e-4) {
+    // The lit line along the edge, brightest at the middle of the bottom and of the top and gone
+    // at the sides. It brightens the color of the glass itself.
+    half3 rimLight(float2 pos, float2 halfSize, float d, half3 color) {
+        if (d < -max(rimWidth.y, rimWidth.w)) {
             return color;
         }
-        float fadeLine = -glow[2];
-        float2 halfFade = halfSize * float2(glow[5], glow[6]);
-        float fadeCorner = min(min(halfFade.x, halfFade.y), max(glow[2] * 1.2, corner));
-        float fadeSdf = rbox(pos - float2(glow[3], glow[4]), halfFade, fadeCorner);
-        float alpha = smoothstep(fadeLine, 0.0, fadeSdf) * smoothstep(fadeLine, 0.0, d);
-        if (glow[8] > 1e-4) {
-            alpha = pow(alpha, glow[7]) * glow[8] + (1.0 - glow[8]) * alpha;
-        }
-        alpha = alpha * (fade.x - fade.y) + fade.y;
-        float n = clamp((random(xy * 0.013) - 0.5) * 0.008 + 0.5, 0.0, 1.0);
-        alpha = clamp(softLight(n, alpha), 0.0, 1.0);
-        return saturate(mix(color, color + 1.0, alpha));
-    }
-    half3 rimLight(float2 pos, float2 halfSize, float d, half3 color, half3 raw) {
-        float2 lineNear = float2(edge[3], edge[4]);
-        float2 lineFar = float2(edge[5], edge[6]);
-        if (d < -max(lineNear.y, lineFar.y)) {
-            return color;
-        }
-        float distanceAll = (halfSize.x + halfSize.y) * 2.0;
-        float ratio = mod(edge[13] + halfSize.x / distanceAll * 0.5 + 0.5, 1.0);
-        float2 dirAbs = abs(normalize(pos));
-        float2 posN = min(float2(dirAbs.xy * halfSize.yx / max(float2(0.001), dirAbs.yx)), halfSize)
-                * sign(pos);
-        float flag = mix(-1.0, 1.0, step(ratio, 0.5)) * dot(float2(-halfSize.y, halfSize.x), posN);
-        float disPoint = distanceAll * min(ratio, 1.0 - ratio) * 2.0;
-        float disPos = getDis(posN, halfSize);
-        float near = mix(disPoint + disPos, abs(disPoint - disPos), step(0.0, flag));
-        near = min(2.0 * distanceAll - near, near);
-        float nearAlpha = edge[7] * smoothstep(edge[10] * distanceAll, edge[9] * distanceAll, near);
-        float farAlpha =
-                edge[8] * smoothstep(edge[12] * distanceAll, edge[11] * distanceAll, distanceAll - near);
-        float nearSdf = smoothstep(-lineNear.y, -lineNear.x, d);
-        float farSdf = smoothstep(-lineFar.y, -lineFar.x, d);
-        if (edge[15] > 1e-4) {
-            nearSdf = pow(nearSdf, edge[14]) * edge[15] + (1.0 - edge[15]) * nearSdf;
-            farSdf = pow(farSdf, edge[14]) * edge[15] + (1.0 - edge[15]) * farSdf;
-        }
-        float lineAlpha = clamp(nearAlpha * nearSdf + farAlpha * farSdf, 0.0, 1.0);
-        float gray = clamp(dot(float3(0.2126, 0.7152, 0.0722), raw) * 1.2, 0.0, 1.0);
-        float improve = (1.0 - gray) * (1.0 - gray);
-        improve = improve * improve * 0.1;
-        half3 lit = saturate(raw + improve);
-        half3 lineColor = half3(edge[0], edge[1], edge[2]);
-        lit = mix(2.0 * lit * lineColor, 1.0 - 2.0 * (1.0 - lit) * (1.0 - lineColor),
-                  step(lineColor, half3(0.5)));
-        return mix(color, saturate(lit), lineAlpha);
+        // Where the ray from the center through this pixel leaves the box, and how far that is
+        // from the middle of the bottom along the outline: 0 there, 1 at the middle of the top.
+        float2 away = max(abs(pos), float2(0.001));
+        float2 hit = away * min(halfSize.x / away.x, halfSize.y / away.y);
+        float nearer = 0.5 * (hit.x + halfSize.y - hit.y) / (halfSize.x + halfSize.y);
+        float along = pos.y > 0.0 ? nearer : 1.0 - nearer;
+        float bottom = rimAlpha.x * (1.0 - smoothstep(rimFade.x, rimFade.y, along)) *
+                peaked(smoothstep(-rimWidth.y, -rimWidth.x, d), 10.0);
+        float top = rimAlpha.y * (1.0 - smoothstep(rimFade.z, rimFade.w, 1.0 - along)) *
+                peaked(smoothstep(-rimWidth.w, -rimWidth.z, d), 10.0);
+        // Doubling leaves black as it is, so dark glass gets a little light on top.
+        float dark = 1.0 - min(1.2 * dot(color, half3(0.2126, 0.7152, 0.0722)), 1.0);
+        half3 lit = saturate(2.0 * color + half(0.2 * dark * dark * dark * dark));
+        return mix(color, lit, half(min(bottom + top, 1.0)));
     }
 
     half overlay(half s, half d) {
@@ -343,7 +339,6 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
             col = mix(col, overlay(c.rgb, col), c.a);
         } else if (mode == 5) {
             col = mix(col, luminosity(c.rgb, col), c.a);
-            col = mix(col, colorDodge(c.rgb, col), c.a);
         } else if (mode == 6) {
             // Neutral glass retains dark/saturated content instead of washing it with grey.
             half luminance = dot(col, half3(0.2126, 0.7152, 0.0722));
@@ -354,7 +349,7 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
     half4 main(float2 xy) {
         float2 halfSize = (bounds.zw - bounds.xy) * 0.5;
         float2 pos = xy - (bounds.xy + halfSize);
-        float corner = min(radius, min(halfSize.x, halfSize.y));
+        float corner = min(pos.y < 0.0 ? radius.x : radius.y, min(halfSize.x, halfSize.y));
         float d = rbox(pos, halfSize, corner);
         float2 src = xy;
         float2 n = float2(0.0);
@@ -372,9 +367,9 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
         half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
         rgb = saturate(mix(half3(luma), rgb, lift.z));
         rgb = mix(rgb, axTint.rgb, axTint.a);
-        if (edge[7] + edge[8] > 0.0 || glow[0] > 0.0) {
-            rgb = innerGlow(xy, pos, halfSize, corner, d, rgb);
-            rgb = rimLight(pos, halfSize, d, rgb, col.rgb);
+        if (rimAlpha.x + rimAlpha.y + glow.x > 0.0) {
+            rgb = rimLight(pos, halfSize, d, rgb);
+            rgb = innerGlow(pos, halfSize, d, rgb);
         }
         if (axRim[0] > 0.0) {
             rgb = axRimLight(pos, halfSize, corner, d, rgb);
@@ -477,7 +472,11 @@ void BlurFilter::setDisplay(const std::string& namePlusId) {
 }
 
 bool BlurFilter::glassSamplesInput(int32_t material) const {
-    return mLiquidGlass && (material == 0 || material == kDimmedGlassMaterial) && !(mCosGlassEffect != nullptr && cosGlassStyle());
+    if (material == kLightFaceMaterial || material == kDarkFaceMaterial) {
+        return mLiquidGlassEffect != nullptr;
+    }
+    return mLiquidGlass && isClearMaterial(material) &&
+            !(mCosGlassEffect != nullptr && cosGlassStyle());
 }
 
 // The rim lens of a glass slab (see LENS_SKSL), in the region's own coordinates. A zero shift
@@ -494,11 +493,16 @@ struct GlassLens {
 
 // How far glass rims refract, from the Liquid Glass Refraction setting: 0-100% of the
 // strongest bend, 60% by default. debug.lg.sf.lens overrides it while tuning.
+static constexpr int kDefaultRefractionPercent = 60;
+static constexpr float kRefractionPerPercent = 0.015f;
+static constexpr float kDefaultRefraction = kDefaultRefractionPercent * kRefractionPerPercent;
+
 static float refractionStrength() {
     static CachedProperty percent("persist.sys.synkaeon.liquid_glass_refraction");
     const std::string& value = percent.get();
-    const int amount = std::clamp(value.empty() ? 60 : std::atoi(value.c_str()), 0, 100);
-    return std::max(tune("lens", amount * 0.015f), 0.0f);
+    const int amount = std::clamp(value.empty() ? kDefaultRefractionPercent
+                                                : std::atoi(value.c_str()), 0, 100);
+    return std::max(tune("lens", amount * kRefractionPerPercent), 0.0f);
 }
 
 // AeonLab's appearance sliders, in percent, set by the window manager.
@@ -610,31 +614,92 @@ static float densityScale() {
 }
 
 // In the iOS style, the dock's material (11) is glass like iPadOS's dock and Search field, and
-// so is every other rounded slab outside COS's own materials. ColorOS's glass is frosted only.
-static bool iosGlass(const SkRRect& region, int32_t material, bool liquidGlass) {
-    if (region.isRect() || !liquidGlass || cosGlassStyle()) return false;
-    return material == 11 || material == 0 || material == BlurFilter::kDimmedGlassMaterial;
+// so is every other rounded slab outside COS's own materials, see glassDome(). ColorOS's glass is
+// frosted only.
+static bool iosGlass(const SkRRect& region, bool liquidGlass) {
+    return !region.isRect() && liquidGlass && !cosGlassStyle();
+}
+
+struct GlassShape {
+    SkRect bounds;
+    // x: of the corners at the top, y: at the bottom. Cards in a stack have both kinds.
+    SkV2 radius;
+
+    float maxRadius() const { return std::max(radius.x, radius.y); }
+};
+
+// The whole slab that a region shows. A slab that is cut off at a side, such as one scrolled out of
+// its panel, has square or flattened corners there. Its curve goes on past the cut, so no rim runs
+// along it.
+static GlassShape glassShape(const SkRRect& region) {
+    const auto rounder = [&region](SkRRect::Corner a, SkRRect::Corner b) {
+        const SkVector first = region.radii(a), second = region.radii(b);
+        return second.fX > first.fX ? second : first;
+    };
+    const SkVector top = rounder(SkRRect::kUpperLeft_Corner, SkRRect::kUpperRight_Corner);
+    const SkVector bottom = rounder(SkRRect::kLowerLeft_Corner, SkRRect::kLowerRight_Corner);
+    const SkVector left = rounder(SkRRect::kUpperLeft_Corner, SkRRect::kLowerLeft_Corner);
+    const SkVector right = rounder(SkRRect::kUpperRight_Corner, SkRRect::kLowerRight_Corner);
+    // What a cut leaves of a corner still has the radius on its longer side.
+    GlassShape shape{region.rect(), {std::max(top.fX, top.fY), std::max(bottom.fX, bottom.fY)}};
+    const auto isCut = [](const SkVector& corner, const SkVector& other) {
+        return corner.fY <= 0.0f ? other.fY > 0.0f : corner.fY < corner.fX - 0.5f;
+    };
+    // A square corner is taken to be like the one at the other end.
+    if (isCut(bottom, top)) {
+        if (bottom.fY <= 0.0f) shape.radius.y = shape.radius.x;
+        shape.bounds.fBottom += shape.radius.y - bottom.fY;
+    }
+    if (isCut(top, bottom)) {
+        if (top.fY <= 0.0f) shape.radius.x = shape.radius.y;
+        shape.bounds.fTop -= shape.radius.x - top.fY;
+    }
+    const auto isCutAside = [](const SkVector& corner, const SkVector& other) {
+        return corner.fX <= 0.0f ? other.fX > 0.0f : corner.fX < corner.fY - 0.5f;
+    };
+    if (isCutAside(left, right)) {
+        shape.bounds.fLeft -= left.fX <= 0.0f ? right.fY : left.fY - left.fX;
+    }
+    if (isCutAside(right, left)) {
+        shape.bounds.fRight += right.fX <= 0.0f ? left.fY : right.fY - right.fX;
+    }
+    return shape;
 }
 
 static GlassLens glassLens(const SkRRect& region, int32_t material, bool liquidGlass) {
     GlassLens lens;
-    if (!iosGlass(region, material, liquidGlass)) return lens;
-    const SkRect& rect = region.rect();
-    const float corner = region.radii(SkRRect::kUpperLeft_Corner).fX;
+    if (material != 11 || !iosGlass(region, liquidGlass)) return lens;
+    const GlassShape shape = glassShape(region);
+    const SkRect& rect = shape.bounds;
     const float half = std::min(rect.width(), rect.height()) * 0.5f;
     if (half < 1.0f) return lens;
     // The rim curves away over the corner's depth, never past the middle of the slab.
-    lens.depth = std::clamp(corner * tune("lens_band", 1.0f), std::min(6.0f, half), half);
+    lens.depth =
+            std::clamp(shape.maxRadius() * tune("lens_band", 1.0f), std::min(6.0f, half), half);
     lens.shift = lens.depth * refractionStrength();
     lens.ior = std::max(tune("lens_ior", 1.5f), 1.01f);
     lens.height = std::max(tune("lens_height", 1.0f), 0.01f);
     // At the very edge the surface stands upright: tan(90deg - critical angle).
     lens.scale = std::tan(static_cast<float>(M_PI_2) - std::asin(1.0f / lens.ior));
-    if (material == 11) {
-        lens.rimWidth = tune("lens_rim_dp", 1.5f) * densityScale();
-        lens.rimStrength = std::max(tune("lens_rim", 0.35f), 0.0f) * glassHighlight();
-    }
+    lens.rimWidth = tune("lens_rim_dp", 1.5f) * densityScale();
+    lens.rimStrength = std::max(tune("lens_rim", 0.35f), 0.0f) * glassHighlight();
     return lens;
+}
+
+// The curved edge of a glass slab in pixels, as the "dome" of LiquidGlassEffect. It grows with the
+// slab up to a limit, so small buttons bend as much for their size as cards do. The refraction
+// setting scales how far it looks, with the default as 1. A nearly clear slab, whose blur is
+// weaker than the crossfade radius, bends a little more. "clarity" is 1 for a clear one.
+static SkV2 glassDome(const SkRRect& region, bool liquidGlass, float clarity) {
+    if (!iosGlass(region, liquidGlass)) return {1.0f, 0.0f};
+    const SkRect rect = glassShape(region).bounds;
+    const float side = std::min(rect.width(), rect.height());
+    const float dp = densityScale();
+    const float depth = 0.25f + 0.11f * clarity;
+    const float amount = 0.5f + 0.15f * clarity;
+    return {std::max(std::min(side * depth, tune("dome_band_dp", 20.0f) * dp), 1.0f),
+            std::min(side * amount, tune("dome_dp", 60.0f) * dp) * refractionStrength() /
+                    kDefaultRefraction};
 }
 
 static void setLensUniforms(SkRuntimeShaderBuilder& builder, const GlassLens& lens) {
@@ -643,9 +708,26 @@ static void setLensUniforms(SkRuntimeShaderBuilder& builder, const GlassLens& le
     builder.uniform("lensRim") = SkV2{std::max(lens.rimWidth, 0.5f), lens.rimStrength};
 }
 
-float BlurFilter::lensReach(const SkRRect& region, int32_t material) const {
-    return glassLens(region, material, mLiquidGlass).shift;
+// The outermost line of the edge, as the "ray" of LiquidGlassEffect. Clear glass has none, and the
+// tiles of the shade show one color there anyway.
+static SkV3 glassRay(const SkRRect& region, int32_t material, bool liquidGlass, float clarity) {
+    const bool hasRay = material == 0 || material == BlurFilter::kDimmedGlassMaterial ||
+            material == BlurFilter::kLightFaceMaterial || material == BlurFilter::kDarkFaceMaterial;
+    if (!hasRay || !iosGlass(region, liquidGlass) || refractionStrength() <= 0.0f) {
+        return {1.0f, 0.0f, 0.0f};
+    }
+    const float dp = densityScale();
+    return {std::max(tune("ray_dp", 1.0f) * dp, 1.0f), tune("ray_reach_dp", 16.0f) * dp,
+            std::clamp(tune("ray", 0.6f) * (1.0f - clarity), 0.0f, 1.0f)};
 }
+
+float BlurFilter::lensReach(const SkRRect& region, int32_t material) const {
+    const SkV3 ray = glassRay(region, material, mLiquidGlass, 0.0f);
+    return std::max(glassLens(region, material, mLiquidGlass).shift, ray.z > 0.0f ? ray.y : 0.0f);
+}
+
+// The brightest that a slab may get. Above white there is no limit.
+static constexpr float kNoCap = 2.0f;
 
 struct CosGlassLayers {
     SkV4 modes;
@@ -681,6 +763,10 @@ static const CosGlassLayers& cosGlassLayers(int32_t material) {
     static const CosGlassLayers lightCard{SkV4{5, 3, 0, 0},
                                           {argb(0x19404040), argb(0x4D737373), argb(0),
                                            argb(0)}};
+    // A card shows the backdrop of the panel around it, so it brings the layers of the panel.
+    static const CosGlassLayers shadeCard{SkV4{5, 2, 5, 3},
+                                          {argb(0xA6000000), argb(0x33999999), argb(0x59404040),
+                                           argb(0x66737373)}};
     static const CosGlassLayers headsUp{SkV4{5, 3, 0, 0},
                                         {argb(0x8C595959), argb(0xFF333333), argb(0), argb(0)}};
     static const CosGlassLayers lightHeadsUp{SkV4{5, 3, 0, 0},
@@ -689,7 +775,15 @@ static const CosGlassLayers& cosGlassLayers(int32_t material) {
     // Explicit opt-in dock material. Keep the regular COS materials and shade unchanged.
     static const CosGlassLayers dock{SkV4{6, 0, 0, 0},
                                      {argb(0xFFD4D4D4), argb(0), argb(0), argb(0)}};
+    // The bouncer glass, over a full screen rect with no rim. Blended like the panel, so that the
+    // wallpaper keeps its color and dark ones stay dark.
+    static const CosGlassLayers bouncer{SkV4{5, 2, 0, 0},
+                                        {argb(0x73262626), argb(0x66A6A6A6), argb(0), argb(0)}};
     switch (material) {
+        case BlurFilter::kShadeCardMaterial:
+            return shadeCard;
+        case 12:
+            return bouncer;
         case 11:
             return dock;
         case 2:
@@ -715,25 +809,31 @@ static const CosGlassLayers& cosGlassLayers(int32_t material) {
     }
 }
 
+// The lit line on the edge of the glass, along its bottom and its top: full up to "solid", then
+// fading out up to "end", in px. "fade" is the same along the edge, see rimLight.
 struct CosRimTemplate {
-    float nearWidth;
-    float farWidth;
-    float alphaNear;
-    float alphaFar;
-    float fade[4];
+    float bottomSolid;
+    float bottomEnd;
+    float topSolid;
+    float topEnd;
+    float alphaBottom;
+    float alphaTop;
+    SkV4 fade;
     float glowAlpha;
     float glowOffset;
 };
 
 static const CosRimTemplate& cosRimTemplate(int32_t material) {
-    static const CosRimTemplate inactiveDark{7, 4, 0.35f, 0.4f, {0.25f, 0.6f, 0.15f, 0.5f}, 0.07f,
-                                             25};
-    static const CosRimTemplate inactiveLight{7, 4, 0.25f, 0.6f, {0.25f, 0.6f, 0.15f, 0.5f},
-                                              0.15f, 36};
-    static const CosRimTemplate active{8, 2, 0.5f, 0.5f, {0.3f, 0.6f, 0.3f, 0.6f}, 0.15f, 36};
-    static const CosRimTemplate headsUp{7, 4, 0.4f, 0.4f, {0.2f, 0.5f, 0.2f, 0.5f}, 0.07f, 25};
-    static const CosRimTemplate lightHeadsUp{7, 4, 0.8f, 0.8f, {0.2f, 0.5f, 0.2f, 0.5f}, 0.15f,
-                                             36};
+    static const CosRimTemplate inactiveDark{2, 9, 2, 6, 0.35f, 0.4f,
+                                             {0.25f, 0.6f, 0.15f, 0.5f}, 0.07f, 25};
+    static const CosRimTemplate inactiveLight{2, 9, 2, 6, 0.25f, 0.6f,
+                                              {0.25f, 0.6f, 0.15f, 0.5f}, 0.15f, 36};
+    static const CosRimTemplate active{1, 9, 2, 3, 0.5f, 0.5f,
+                                       {0.3f, 0.6f, 0.3f, 0.6f}, 0.15f, 36};
+    static const CosRimTemplate headsUp{2, 8, 2, 6, 0.4f, 0.4f,
+                                        {0.2f, 0.5f, 0.2f, 0.5f}, 0.07f, 25};
+    static const CosRimTemplate lightHeadsUp{2, 8, 2, 6, 0.8f, 0.8f,
+                                             {0.2f, 0.5f, 0.2f, 0.5f}, 0.15f, 36};
     switch (material) {
         case 2:
         case 4:
@@ -748,22 +848,6 @@ static const CosRimTemplate& cosRimTemplate(int32_t material) {
         default:
             return inactiveDark;
     }
-}
-
-static float cosRimRatio(float w, float h, float radius) {
-    if (w <= 0 || h <= 0) return 0.5f;
-    const float shortSide = std::min(w, h);
-    const float corner = std::min(radius, shortSide / 2);
-    const float side = (w * h - shortSide * shortSide) / (2 * shortSide);
-    float pos = w >= h ? side + h / 2 : h / 2 - side;
-    // A circle skips the corner offset. Ease it in as the shape stretches instead of applying it
-    // whole a pixel off square, or a moving circle's flare jumps as its bounds round.
-    const float longSide = std::max(w, h);
-    const float stretch = radius >= shortSide / 2
-            ? std::clamp((longSide - shortSide) / (shortSide * 0.25f), 0.0f, 1.0f)
-            : 1.0f;
-    pos -= corner / 2 * stretch;
-    return pos * 0.5f / (w + h) + 0.5f;
 }
 
 static SkMatrix getShaderTransform(const SkCanvas* canvas, const SkRect& blurRect,
@@ -861,12 +945,17 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
     const auto blurShader = blurredImage->makeShader(SkTileMode::kMirror, SkTileMode::kMirror,
                                                      linearSampling, &blurMatrix);
 
-    // The same glass otherwise, so everything below handles it as material 0. The ColorOS style
-    // is dark enough on its own.
+    const int32_t regionMaterial = material;
+    // Dimmed glass is the same glass otherwise, so everything below handles it as material 0.
+    // The ColorOS style is dark enough on its own.
     const bool dimmed = material == kDimmedGlassMaterial;
-    if (dimmed) material = 0;
+    const bool isShadeTile = material == kShadeTileMaterial;
+    const bool isLightFace = material == kLightFaceMaterial;
+    const bool isFace = isLightFace || material == kDarkFaceMaterial;
+    if (isClearMaterial(material)) material = 0;
 
-    if (material == 0 && mLiquidGlass && mCosGlassEffect != nullptr && cosGlassStyle()) {
+    if (material == 0 && !isFace && mLiquidGlass &&
+        mCosGlassEffect != nullptr && cosGlassStyle()) {
         material = effectRegion.isRect() ? 5 : 1;
     }
 
@@ -891,13 +980,15 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         if (mLiquidGlass) applyGlassTint(lift.x, lift.y);
         glass.uniform("lift") = lift;
         const float highlight = mLiquidGlass ? glassHighlight() : 1.0f;
-        const SkRect& rect = effectRegion.rect();
-        const float corner = effectRegion.radii(SkRRect::kUpperLeft_Corner).fX;
-        float edge[16] = {};
-        float glow[9] = {};
+        const auto [rect, corners] = glassShape(effectRegion);
+        SkV4 rimWidth{0, 0, 0, 0};
+        SkV2 rimAlpha{0, 0};
+        SkV4 rimFade{0, 1, 0, 1};
+        SkV3 glow{0, 1, 0};
         // The cards' materials take AeonLab's edge highlight and tint in place of
         // their own rim.
-        const bool card = (material >= 1 && material <= 4) || (material >= 7 && material <= 10);
+        const bool card = (material >= 1 && material <= 4) || (material >= 7 && material <= 10) ||
+                material == kShadeCardMaterial;
         const AxRim& ax = axRim();
         static const float kNoRim[20] = {};
         glass.uniform("axRim").set(card && ax.on ? ax.u : kNoRim, 20);
@@ -907,41 +998,46 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
             const CosRimTemplate& rim = cosRimTemplate(material);
             const float px = tune("cos_rim_px", 0.875f);
             const float strength = tune("cos_rim", 1.0f) * highlight;
-            const float edgeValues[16] = {1, 1, 1,
-                                          rim.nearWidth * px, rim.nearWidth * px * 2,
-                                          rim.farWidth * px, rim.farWidth * px * 2,
-                                          rim.alphaNear * strength, rim.alphaFar * strength,
-                                          rim.fade[0], rim.fade[1], rim.fade[2], rim.fade[3],
-                                          cosRimRatio(rect.width(), rect.height(), corner), 10,
-                                          0.5f};
-            std::copy(std::begin(edgeValues), std::end(edgeValues), edge);
-            const float glowValues[9] = {rim.glowAlpha * tune("cos_glow", 1.0f) * highlight, 0,
-                                         40 * px, 0,
-                                         rim.glowOffset * px, 1.3f, 1.3f, 20, 0.5f};
-            std::copy(std::begin(glowValues), std::end(glowValues), glow);
+            rimWidth = SkV4{rim.bottomSolid * px, rim.bottomEnd * px, rim.topSolid * px,
+                            rim.topEnd * px};
+            rimAlpha = SkV2{rim.alphaBottom * strength, rim.alphaTop * strength};
+            rimFade = rim.fade;
+            glow = SkV3{rim.glowAlpha * tune("cos_glow", 1.0f) * highlight, 40 * px,
+                        rim.glowOffset * px};
         }
         glass.uniform("bounds") = SkV4{rect.fLeft, rect.fTop, rect.fRight, rect.fBottom};
-        glass.uniform("radius") = corner;
-        glass.uniform("edge").set(edge, 16);
-        glass.uniform("glow").set(glow, 9);
+        glass.uniform("radius") = corners;
+        glass.uniform("rimWidth") = rimWidth;
+        glass.uniform("rimAlpha") = rimAlpha;
+        glass.uniform("rimFade") = rimFade;
+        glass.uniform("glow") = glow;
         setLensUniforms(glass, glassLens(effectRegion, material, mLiquidGlass));
         paint.setShader(glass.makeShader());
         paint.setAntiAlias(true);
+        if (mMaxCrossFadeRadius > 0 && blurRadius < mMaxCrossFadeRadius) {
+            // A material fades in with the radius, as the plain blur's crossfade does, instead of
+            // tinting and lifting at full strength from the first radius and dropping at zero.
+            paint.setAlphaf(blurAlpha * static_cast<float>(blurRadius) / mMaxCrossFadeRadius);
+        }
         canvas->drawRRect(effectRegion, paint);
         return;
     }
 
     // Liquid Glass: rounded regions become glass slabs; whole-window blurs, such as the shade's,
     // keep the colours behind them vivid instead of greying them out, as iOS's materials do.
-    if (mLiquidGlass && material >= 0 && (!effectRegion.isRect() || blurRadius >= mMaxCrossFadeRadius)) {
-        const bool slab = !effectRegion.isRect();
-        const SkRect& rect = effectRegion.rect();
-        const float radius = slab ? effectRegion.radii(SkRRect::kUpperLeft_Corner).fX : 0.0f;
+    // A face is drawn on every display, or its content could not be read on the plain blur.
+    if ((mLiquidGlass || (isFace && mLiquidGlassEffect != nullptr)) && material >= 0 &&
+        (!effectRegion.isRect() || isTonedMaterial(regionMaterial) ||
+         blurRadius >= mMaxCrossFadeRadius)) {
+        const bool slab = !effectRegion.isRect() || isTonedMaterial(regionMaterial);
+        const GlassShape shape = glassShape(effectRegion);
+        const SkRect& rect = shape.bounds;
         const float shortSide = std::min(rect.width(), rect.height());
         // The curved rim is as deep as the corner, but never past the middle of the glass.
         const float band = slab
                 ? std::max(1.0f,
-                           std::min(std::max(radius * tune("band", 0.6f), 6.0f), shortSide * 0.5f))
+                           std::min(std::max(shape.maxRadius() * tune("band", 0.6f), 6.0f),
+                                    shortSide * 0.5f))
                 : 1.0f;
         SkRuntimeShaderBuilder glass(mLiquidGlassEffect);
         glass.child("blurredInput") = blurShader;
@@ -954,16 +1050,44 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                         ? input->makeShader(SkTileMode::kMirror, SkTileMode::kMirror,
                                             linearSampling, inputMatrix)
                         : blurShader;
-        glass.uniform("clarity") = tune("clarity", 0.0f);
+        // Weak blur gives way to the sharp backdrop, as it does without glass, up to clear glass.
+        const float clarity = slab && blurRadius < mMaxCrossFadeRadius && mMaxCrossFadeRadius > 1.0f
+                ? 1.0f - std::max(static_cast<float>(blurRadius) - 1.0f, 0.0f) /
+                                (mMaxCrossFadeRadius - 1.0f)
+                : 0.0f;
+        glass.uniform("clarity") = std::max(tune("clarity", 0.0f), clarity);
         glass.uniform("bounds") = SkV4{rect.fLeft, rect.fTop, rect.fRight, rect.fBottom};
-        glass.uniform("radius") = radius;
+        glass.uniform("radius") = shape.radius;
         glass.uniform("band") = band;
-        setLensUniforms(glass, glassLens(effectRegion, material, mLiquidGlass));
+        glass.uniform("dome") = glassDome(effectRegion, mLiquidGlass, clarity);
+        glass.uniform("ray") = glassRay(effectRegion, regionMaterial, mLiquidGlass, clarity);
         glass.uniform("rim") = slab ? tune("rim", 0.0f) * glassHighlight() : 0.0f;
-        // A whole window's backdrop, such as the shade's, keeps its colours.
-        float saturation = slab ? tune("slab_sat", 1.1f) : tune("window_sat", 1.0f);
-        float gain = slab ? tune("slab_gain", 0.9f) : tune("window_gain", 1.04f);
+        // A whole window's backdrop, such as the shade's, keeps its colours. The tiles on it show
+        // what is behind the window without the dim that the shade draws over its backdrop. They
+        // bring their own, or white labels would vanish on them over a bright app, and stay more
+        // colourful than the backdrop.
+        float saturation = tune("window_sat", 1.0f);
+        float gain = tune("window_gain", 1.04f);
         float lift = slab ? tune("slab_lift", 0.0f) : tune("window_lift", 0.02f);
+        float cap = kNoCap;
+        if (slab && isLightFace) {
+            // Black behind the glass comes out as a middle grey, for dark content.
+            saturation = tune("light_sat", 1.2f);
+            lift = tune("light_black", 0.4f);
+            gain = tune("light_white", 1.03f) - lift;
+        } else if (slab && isFace) {
+            // White comes out as a grey, for white content. Larger glass has text and is darker.
+            const float side = shortSide / densityScale();
+            const float large = std::clamp((side - 64.0f) / 40.0f, 0.0f, 1.0f);
+            const float small = tune("dark_cap", 0.43f);
+            saturation = tune("dark_sat", 1.3f);
+            lift = tune("dark_black", 0.125f);
+            gain = tune("dark_white", 1.125f) - lift;
+            cap = small + (tune("dark_cap_large", 0.35f) - small) * large;
+        } else if (slab) {
+            saturation = isShadeTile ? tune("shade_tile_sat", 1.76f) : tune("slab_sat", 1.1f);
+            gain = isShadeTile ? tune("shade_tile_gain", 0.42f) : tune("slab_gain", 0.9f);
+        }
         glass.uniform("edgeClear") = tune("edge_clear", 0.08f);
         applyGlassTint(gain, lift);
         if (!slab) {
@@ -982,6 +1106,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         glass.uniform("lift") = lift;
         glass.uniform("cap") = slab && dimmed ? SkV2{tune("slab_knee", 0.12f), tune("slab_cap", 0.26f)}
                                               : SkV2{0.0f, 0.0f};
+        glass.uniform("litCap") = cap;
         paint.setShader(glass.makeShader());
         if (slab) {
             paint.setAntiAlias(true);
@@ -990,7 +1115,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
             if (blurAlpha == 1.0f) {
                 paint.setBlendMode(SkBlendMode::kSrc);
             }
-            canvas->drawRect(rect, paint);
+            canvas->drawRect(effectRegion.rect(), paint);
         }
         return;
     }

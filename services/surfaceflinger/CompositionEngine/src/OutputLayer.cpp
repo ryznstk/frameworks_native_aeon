@@ -648,8 +648,10 @@ void OutputLayer::updateCompositionState(
 
     // These are evaluated every frame as they can potentially change at any
     // time.
-    if (layerFEState->forceClientComposition || !profile.isDataspaceSupported(state.dataspace) ||
-        forceClientComposition) {
+    // Where blur is off, nothing else asks for the flat fills of a layer to be drawn.
+    const bool drawsFills = !layerFEState->isOpaque && hasTonedGlass(layerFEState->blurRegions);
+    if (layerFEState->forceClientComposition || drawsFills ||
+        !profile.isDataspaceSupported(state.dataspace) || forceClientComposition) {
         state.forceClientComposition = true;
     }
 }

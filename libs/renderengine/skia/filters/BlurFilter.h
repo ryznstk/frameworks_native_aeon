@@ -20,6 +20,7 @@
 #include <SkImage.h>
 #include <SkRuntimeEffect.h>
 #include <SkSurface.h>
+#include <ui/BlurRegion.h>
 
 #include <string>
 
@@ -39,6 +40,22 @@ public:
     static constexpr float kInputScale = 0.25f;
     // Downsample scale factor used to improve performance
     static constexpr float kInverseInputScale = 1.0f / kInputScale;
+    // BackgroundBlurDrawable.MATERIAL_SHADE_TILE: glass on the dimmed backdrop of the shade.
+    static constexpr int32_t kShadeTileMaterial = 14;
+    static constexpr int32_t kLightFaceMaterial = BlurRegion::kFaceLight;
+    static constexpr int32_t kDarkFaceMaterial = BlurRegion::kFaceDark;
+    // A card on the dark panel of the ColorOS shade. On the light one it is the same as a tile.
+    static constexpr int32_t kShadeCardMaterial = 17;
+
+    // Glass whose tone keeps its content readable, so square corners have it as well.
+    static constexpr bool isTonedMaterial(int32_t material) {
+        return material >= kShadeTileMaterial && material <= kDarkFaceMaterial;
+    }
+
+    // Glass of the iOS style, which has no frost of ColorOS.
+    static constexpr bool isClearMaterial(int32_t material) {
+        return material == 0 || material == kDimmedGlassMaterial || isTonedMaterial(material);
+    }
 
     explicit BlurFilter(RuntimeEffectManager& effectManager, float maxCrossFadeRadius = 10.0f);
     virtual ~BlurFilter(){}
