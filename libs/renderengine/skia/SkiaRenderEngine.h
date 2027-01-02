@@ -285,8 +285,9 @@ private:
     std::shared_ptr<AutoBackendTexture::LocalRef> getOrCreateBackendTexture(
             const sp<GraphicBuffer>& buffer, bool isOutputBuffer) REQUIRES(mRenderingMutex);
     void initCanvas(SkCanvas* canvas, const DisplaySettings& display);
-    bool canDrawBackdropReduced(const LayerSettings& layer, const DisplaySettings& display,
-                                SkCanvas* dstCanvas);
+    bool canReduceBackdrop() const;
+    bool coversOutputWithBlur(const LayerSettings& layer, const DisplaySettings& display,
+                              SkCanvas* dstCanvas);
     void drawShadow(SkCanvas* canvas, const SkRRect& casterRRect,
                     const ShadowSettings& shadowSettings);
     std::future<void> drainOOPRBuffers(const std::vector<OoprLayer>& layers) override;
@@ -360,6 +361,15 @@ private:
     sk_sp<SkSurface> mCompositionLayerSurface;
     // Copy of the destination used as the input of an upper blur layer that cross-fades with it.
     sk_sp<SkSurface> mBlurInputCopySurface;
+
+    // Content behind a full-screen blur whose layer asks for a static backdrop.
+    struct StaticBackdrop {
+        DisplaySettings display;
+        uint32_t blurLayerId = 0;
+        long dimmingRatio = 0;
+        sk_sp<SkSurface> surface;
+    };
+    StaticBackdrop mStaticBackdrop;
 
     // Mutex guarding rendering operations, so that internal state related to
     // rendering that is potentially modified by multiple threads is guaranteed thread-safe.

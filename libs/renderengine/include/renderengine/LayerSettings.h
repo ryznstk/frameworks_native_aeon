@@ -161,6 +161,7 @@ struct LayerSettings {
     gui::BoxShadowSettings boxShadowSettings;
 
     int backgroundBlurRadius = 0;
+    // Negative to draw the content behind the blur only once.
     int32_t blurThrottlingTargetFps = 0;
     float backgroundBlurScale = 1.0f;
 

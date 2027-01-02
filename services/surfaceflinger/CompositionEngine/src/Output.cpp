@@ -39,6 +39,7 @@
 
 #include <com_android_graphics_libgui_flags.h>
 
+#include <atomic>
 #include <optional>
 #include <thread>
 
@@ -889,6 +890,12 @@ void Output::updateCompositionState(const compositionengine::CompositionRefreshA
 
     mLayerRequestingBackgroundBlur = findLayerRequestingBackgroundComposition();
     bool forceClientComposition = mLayerRequestingBackgroundBlur != nullptr;
+    if (!mLayerRequestingBackgroundBlur) {
+        mBlurSessionId = 0;
+    } else if (mBlurSessionId == 0) {
+        static std::atomic<uint64_t> sNextBlurSessionId{1};
+        mBlurSessionId = sNextBlurSessionId++;
+    }
 
     auto* properties = getOverlaySupport();
 
@@ -1566,6 +1573,7 @@ renderengine::DisplaySettings Output::generateClientCompositionDisplaySettings(
 
     renderengine::DisplaySettings clientCompositionDisplay;
     clientCompositionDisplay.namePlusId = mNamePlusId;
+    clientCompositionDisplay.blurSessionId = mBlurSessionId;
     clientCompositionDisplay.physicalDisplay = outputState.framebufferSpace.getContent();
     clientCompositionDisplay.clip = outputState.layerStackSpace.getContent();
     clientCompositionDisplay.orientation =

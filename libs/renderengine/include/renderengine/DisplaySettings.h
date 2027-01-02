@@ -111,6 +111,9 @@ struct DisplaySettings {
     // True if this display is a virtual, sampling, or transient output that should skip blur swap
     // chain tracking.
     bool skipBlurTracking = false;
+
+    // Changes each time the output starts showing a background blur, 0 outside of one.
+    uint64_t blurSessionId = 0;
 };
 
 static inline bool operator==(const DisplaySettings& lhs, const DisplaySettings& rhs) {
@@ -123,7 +126,7 @@ static inline bool operator==(const DisplaySettings& lhs, const DisplaySettings&
             lhs.orientation == rhs.orientation &&
             lhs.targetLuminanceNits == rhs.targetLuminanceNits &&
             lhs.skipBlurTracking == rhs.skipBlurTracking && lhs.dimmingStage == rhs.dimmingStage &&
-            lhs.renderIntent == rhs.renderIntent;
+            lhs.renderIntent == rhs.renderIntent && lhs.blurSessionId == rhs.blurSessionId;
 }
 
 static const char* orientation_to_string(uint32_t orientation) {
